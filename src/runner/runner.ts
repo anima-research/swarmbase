@@ -18,49 +18,24 @@
  *                   {type:'agent', callId, prompt, optsJson}
  *                   {type:'done', json} | {type:'fail', message, stack}
  */
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { wrapScript } from './wrap.js';
 
-interface StartMsg { type: 'start'; script: string; args: unknown; budgetUsd: number }
-type ParentMsg =
+export interface StartMsg { type: 'start'; script: string; args: unknown; budgetUsd: number }
+export type ParentMsg =
   | StartMsg
   | { type: 'agentResult'; callId: number; json: string }
   | { type: 'agentError'; callId: number; message: string }
+  | { type: 'cancel'; reason?: string }
+  | { type: 'abort'; reason?: string }
   | { type: 'spent'; usd: number }
   | { type: 'ping' };
-
-const send = (m: unknown): void => { process.send?.(m); };
-
-let spentUsd = 0;
-let nextCallId = 1;
-const pending = new Map<number, { ok: (json: string) => void; err: (msg: string) => void }>();
-let finished = false;
 
 /** Every bridge method swallows its own failures: an exception thrown in this
  *  realm must never propagate into the script as a host-realm Error. */
 const guard = <A extends unknown[], R>(fn: (...a: A) => R, fallback: R) => (...a: A): R => {
   try { return fn(...a); } catch { return fallback; }
-};
-
-const rawBridge = {
-  agent(prompt: string, optsJson: string, ok: (json: string) => void, err: (msg: string) => void): void {
-    const callId = nextCallId++;
-    pending.set(callId, { ok, err });
-    send({ type: 'agent', callId, prompt: String(prompt), optsJson: String(optsJson) });
-  },
-  phase(title: string): void { send({ type: 'phase', title: String(title) }); },
-  log(message: string): void { send({ type: 'log', message: String(message) }); },
-  spent(): number { return spentUsd; },
-  done(json: string): void {
-    if (finished) return;
-    finished = true;
-    send({ type: 'done', json: String(json) });
-  },
-  fail(message: string, stack: string): void {
-    if (finished) return;
-    finished = true;
-    send({ type: 'fail', message: String(message), stack: String(stack) });
-  },
 };
 
 /** Runs inside the context. Everything it defines is a context-realm object. */
@@ -89,6 +64,26 @@ const PRELUDE = String.raw`
   SBDate.parse = RealDate.parse;
   SBDate.now = unavailable('Date.now()');
   globalThis.Date = SBDate;
+
+  // Block high-resolution clocks and cryptographic randomness so workflow replay
+  // stays strictly deterministic across runs and resumes.
+  Object.defineProperty(globalThis, 'performance', {
+    value: Object.freeze({
+      now: unavailable('performance.now()'),
+    }),
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  Object.defineProperty(globalThis, 'crypto', {
+    value: Object.freeze({
+      getRandomValues: unavailable('crypto.getRandomValues()'),
+      randomUUID: unavailable('crypto.randomUUID()'),
+    }),
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
 
   const str = (v) => {
     if (typeof v === 'string') return v;
@@ -159,50 +154,126 @@ const PRELUDE = String.raw`
 })();
 `;
 
-function start(m: StartMsg): void {
-  const ctx = vm.createContext({});
-  (ctx as Record<string, unknown>).__sb_bridge = bridge;
-  (ctx as Record<string, unknown>).__sb_args = m.args === undefined ? undefined : JSON.stringify(m.args);
-  (ctx as Record<string, unknown>).__sb_budget = m.budgetUsd;
-  vm.runInContext(PRELUDE, ctx, { filename: 'swarmbase-prelude.js' });
-  let script: vm.Script;
-  try {
-    script = new vm.Script(wrapScript(m.script), { filename: 'workflow.js', lineOffset: -1 });
-  } catch (e) {
-    bridge.fail(`script does not compile: ${(e as Error).message}`, (e as Error).stack ?? '');
-    return;
-  }
-  try {
-    // The timeout bounds only the synchronous part (a top-level busy loop).
-    script.runInContext(ctx, { timeout: 10_000 });
-  } catch (e) {
-    bridge.fail((e as Error).message, (e as Error).stack ?? '');
-    return;
-  }
-  const meta = (ctx as Record<string, unknown>).__sb_meta;
-  if (meta !== undefined) {
-    try { send({ type: 'meta', json: JSON.stringify(meta) }); } catch { /* unserializable meta is just not shown */ }
-  }
+export interface RunnerController {
+  handleMessage(m: ParentMsg): void;
+  abortPending(reason: string): number;
+  pendingSize(): number;
+  isFinished(): boolean;
 }
 
-const bridge = {
-  agent: guard(rawBridge.agent, undefined),
-  phase: guard(rawBridge.phase, undefined),
-  log: guard(rawBridge.log, undefined),
-  spent: guard(rawBridge.spent, 0),
-  done: guard(rawBridge.done, undefined),
-  fail: guard(rawBridge.fail, undefined),
-};
+export function createRunner(send: (m: unknown) => void): RunnerController {
+  let spentUsd = 0;
+  let nextCallId = 1;
+  const pending = new Map<number, { ok: (json: string) => void; err: (msg: string) => void }>();
+  let finished = false;
 
-process.on('message', (raw: unknown) => {
-  const m = raw as ParentMsg;
-  switch (m.type) {
-    case 'start': start(m); break;
-    case 'spent': spentUsd = m.usd; break;
-    case 'ping': send({ type: 'pong' }); break;
-    case 'agentResult': { const p = pending.get(m.callId); pending.delete(m.callId); try { p?.ok(m.json); } catch { /* script-side */ } break; }
-    case 'agentError': { const p = pending.get(m.callId); pending.delete(m.callId); try { p?.err(m.message); } catch { /* script-side */ } break; }
+  function abortPending(reason: string): number {
+    const count = pending.size;
+    if (count === 0) return 0;
+    const entries = [...pending.values()];
+    pending.clear();
+    for (const p of entries) {
+      try { p.err(reason); } catch { /* script-side */ }
+    }
+    return count;
   }
-});
 
-process.on('disconnect', () => process.exit(0));
+  const rawBridge = {
+    agent(prompt: string, optsJson: string, ok: (json: string) => void, err: (msg: string) => void): void {
+      if (finished) {
+        try { err('run already finished'); } catch { /* script-side */ }
+        return;
+      }
+      const callId = nextCallId++;
+      pending.set(callId, { ok, err });
+      send({ type: 'agent', callId, prompt: String(prompt), optsJson: String(optsJson) });
+    },
+    phase(title: string): void { send({ type: 'phase', title: String(title) }); },
+    log(message: string): void { send({ type: 'log', message: String(message) }); },
+    spent(): number { return spentUsd; },
+    done(json: string): void {
+      if (finished) return;
+      finished = true;
+      abortPending('run completed');
+      send({ type: 'done', json: String(json) });
+    },
+    fail(message: string, stack: string): void {
+      if (finished) return;
+      finished = true;
+      abortPending(message ? String(message) : 'run failed');
+      send({ type: 'fail', message: String(message), stack: String(stack) });
+    },
+  };
+
+  const bridge = {
+    agent: guard(rawBridge.agent, undefined),
+    phase: guard(rawBridge.phase, undefined),
+    log: guard(rawBridge.log, undefined),
+    spent: guard(rawBridge.spent, 0),
+    done: guard(rawBridge.done, undefined),
+    fail: guard(rawBridge.fail, undefined),
+  };
+
+  function start(m: StartMsg): void {
+    const ctx = vm.createContext({});
+    (ctx as Record<string, unknown>).__sb_bridge = bridge;
+    (ctx as Record<string, unknown>).__sb_args = m.args === undefined ? undefined : JSON.stringify(m.args);
+    (ctx as Record<string, unknown>).__sb_budget = m.budgetUsd;
+    vm.runInContext(PRELUDE, ctx, { filename: 'swarmbase-prelude.js' });
+    let script: vm.Script;
+    try {
+      script = new vm.Script(wrapScript(m.script), { filename: 'workflow.js', lineOffset: -1 });
+    } catch (e) {
+      bridge.fail(`script does not compile: ${(e as Error).message}`, (e as Error).stack ?? '');
+      return;
+    }
+    try {
+      // The timeout bounds only the synchronous part (a top-level busy loop).
+      script.runInContext(ctx, { timeout: 10_000 });
+    } catch (e) {
+      bridge.fail((e as Error).message, (e as Error).stack ?? '');
+      return;
+    }
+    const meta = (ctx as Record<string, unknown>).__sb_meta;
+    if (meta !== undefined) {
+      try { send({ type: 'meta', json: JSON.stringify(meta) }); } catch { /* unserializable meta is just not shown */ }
+    }
+  }
+
+  function handleMessage(m: ParentMsg): void {
+    switch (m.type) {
+      case 'start': start(m); break;
+      case 'spent': spentUsd = m.usd; break;
+      case 'ping': send({ type: 'pong' }); break;
+      case 'agentResult': { const p = pending.get(m.callId); pending.delete(m.callId); try { p?.ok(m.json); } catch { /* script-side */ } break; }
+      case 'agentError': { const p = pending.get(m.callId); pending.delete(m.callId); try { p?.err(m.message); } catch { /* script-side */ } break; }
+      case 'cancel':
+      case 'abort': {
+        const reason = m.reason ? String(m.reason) : 'run cancelled';
+        finished = true;
+        const cleared = abortPending(reason);
+        send({ type: 'cancelled', cleared, reason });
+        break;
+      }
+    }
+  }
+
+  return {
+    handleMessage,
+    abortPending,
+    pendingSize: () => pending.size,
+    isFinished: () => finished,
+  };
+}
+
+const isMain = typeof process.send === 'function'
+  || (typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href);
+
+if (isMain) {
+  const runner = createRunner((m: unknown) => { process.send?.(m); });
+  process.on('message', (raw: unknown) => runner.handleMessage(raw as ParentMsg));
+  process.on('disconnect', () => {
+    runner.abortPending('parent disconnected');
+    process.exit(0);
+  });
+}

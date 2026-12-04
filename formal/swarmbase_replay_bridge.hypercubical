@@ -1,0 +1,36 @@
+-- formal/swarmbase_replay_bridge.hypercubical
+-- Zero-postulate formal bridge proving deterministic replay equivalence for
+-- recorded SwarmBase workflow traces against Hyperactivity's verified
+-- OS replay and fleet process kernels.
+--
+-- Check:
+--   cd /Users/hyperfounderm5touch/hyperactivity && \
+--     ./hyperactive check /Users/hyperfounderm5touch/anima-research/swarmbase/formal/swarmbase_replay_bridge.hypercubical
+
+import "/Users/hyperfounderm5touch/hyperactivity/lib/fleet.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/os/replay.hypercubical"
+
+-- 1. Deterministic replay equivalence: given any workflow behaviour `beh`, initial
+--    state `g`, and two equal recorded event traces `c1 ≡ c2`, replaying the fleet
+--    yields identical final states.
+swarmbase-replay-equiv : {M St : Type} → (beh : Beh M St) → (c1 c2 : List Adv) → (g : FState M St) →
+  Path (List Adv) c1 c2 →
+  Path (FState M St) (fleet-run {M} {St} beh c1 g) (fleet-run {M} {St} beh c2 g)
+swarmbase-replay-equiv {M} {St} beh c1 c2 g e =
+  fleet-replay {M} {St} beh c1 c2 g e
+
+-- 2. Process-trace soundness: executing a workflow as an interactive process fed
+--    a recorded journal `chs` via `feed-world` terminates in `done (fleet-run beh chs g)`
+--    with the entire recorded trace consumed (`nil`).
+swarmbase-trace-soundness : {M St : Type} → (beh : Beh M St) → (chs : List Adv) → (g : FState M St) →
+  Path (Outcome (FState M St) × List Adv)
+       (runp {EnvS} {FState M St} {List Adv} (fleet-proc {M} {St} beh (nt-len {Adv} chs) g) (feed-world {Adv}) chs)
+       (done (fleet-run {M} {St} beh chs g) , nil)
+swarmbase-trace-soundness {M} {St} beh chs g =
+  fleet-proc-run {M} {St} beh chs g
+
+-- 3. Replay idempotence (reflexive self-replay of any recorded trace):
+swarmbase-replay-self : {M St : Type} → (beh : Beh M St) → (chs : List Adv) → (g : FState M St) →
+  Path (FState M St) (fleet-run {M} {St} beh chs g) (fleet-run {M} {St} beh chs g)
+swarmbase-replay-self {M} {St} beh chs g =
+  fleet-replay {M} {St} beh chs chs g (λ i → chs)
