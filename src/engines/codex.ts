@@ -1,8 +1,9 @@
 /**
- * `codex` engine — one `codex exec --json` process per agent() call, pointed
- * through the daemon's UsageMeter at the configured Responses endpoint (an
- * inference gateway's codex leg). Same contract as the claude engine:
- * AgentOutcome, activity events, process-group kill.
+ * `codex` engine — one `codex app-server` process per agent() call (JSON-RPC
+ * on stdio, one thread, one turn), pointed through the daemon's UsageMeter
+ * at the configured Responses endpoint (an inference gateway's codex leg).
+ * Same contract as the claude engine: AgentOutcome, activity events,
+ * process-group kill.
  *
  * Isolation (measured with codex-cli 0.158):
  *  - The CLI's own sandbox confines WRITES to the workspace but reads the whole
@@ -18,9 +19,8 @@
  *    inside it (verified). `sandbox: "none"` leaves the deny-list alone.
  *  - A throwaway CODEX_HOME per agent: config, auth (none: the meter bearer is
  *    a provider header), logs, sqlite state. Deleted when the agent ends.
- *    `--ephemeral` keeps rollouts off disk; `--ignore-rules` skips execpolicy
- *    files a workspace could plant; the workspace is never trusted, so a
- *    `.codex/` dir in it is ignored.
+ *    An ephemeral thread keeps rollouts off disk; the workspace is marked
+ *    untrusted, so a `.codex/` dir in it (config, execpolicy rules) is ignored.
  *  - Tools per profile: think = none (`shell_tool`, `unified_exec`, web search
  *    off); read = shell under `:read-only` with NO network (the outer wrapper
  *    shares the host's network namespace, so a shell with network would reach
@@ -29,23 +29,26 @@
  *    (trusted callers only, like the claude engine's Bash). Sub-agents, goals,
  *    image viewing and user-input requests are off everywhere (the image tool
  *    reads files from the CLI process, outside its sandbox).
- *  - Budget: the CLI reports usage only in `turn.completed`, and an exec run
- *    is one turn, so the meter prices every response as it passes: the agent
+ *  - Budget: the meter prices every response as it passes: the agent
  *    is stopped when its token ceiling (opts.maxTokens, clamped by the daemon
  *    and reserved from the run's token budget) or, when a price row exists for
  *    the model, its USD cap is crossed. Overshoot is bounded by one response.
  *    Without a price row the agent costs $0 and the token budget is the limit
  *    (the ChatGPT backend is subscription-metered). When the meter saw no
- *    usage (a response it could not parse), the CLI's own `turn.completed`
+ *    usage (a response it could not parse), the CLI's own token
  *    count is used instead.
+ *  - Steering: `turn/steer` adds a user message to the running turn; the model
+ *    reads it with its next request. Needs no WebSocket.
  *
  * Gotchas:
- *  - Prompt on stdin (`-`); with a prompt argument and a non-TTY stdin the CLI
- *    waits for stdin.
- *  - `--output-schema` makes the final message strict JSON; harvest it from
- *    the last `agent_message` item.
- *  - `item.type: "error"` items are advisory ("model metadata not found"):
- *    a run fails on `turn.failed`, `error`, or a non-zero exit only.
+ *  - `thread/start` must not name a sandbox or approval policy: either one
+ *    replaces the permission profile `default_permissions` selects.
+ *  - `outputSchema` makes the final message strict JSON; harvest it from the
+ *    last `agentMessage` item.
+ *  - `warning` and retried `error` notifications are advisory: a run fails on
+ *    a failed turn or an exit before the turn ended.
+ *  - The transcript file keeps the `codex exec --json` event shapes, which the
+ *    dashboard reads (see execItem).
  */
 import { spawn } from 'node:child_process';
 import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -217,6 +220,9 @@ export function renderConfig(spec: CodexAgentSpec, meter: { baseUrl: string; bea
     'approval_policy = "never"',
     'web_search = ' + (spec.profile === 'think' ? '"disabled"' : '"cached"'),
     '',
+    `[projects.${tomlStr(spec.cwd)}]`,
+    'trust_level = "untrusted"',
+    '',
     '[history]',
     'persistence = "none"',
     '',
@@ -268,15 +274,25 @@ export function renderConfig(spec: CodexAgentSpec, meter: { baseUrl: string; bea
   return lines.join('\n');
 }
 
-export function buildArgs(spec: CodexAgentSpec, schemaPath: string | null): string[] {
-  const args = [
-    'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-rules',
-    '-C', spec.cwd,
-    '-m', spec.model,
-  ];
-  if (schemaPath) args.push('--output-schema', schemaPath);
-  args.push('-'); // prompt on stdin
-  return args;
+/** The `-c` repeats what config.toml says; it marks the process as ours (looksLikeCodexAgent). */
+export function buildArgs(): string[] {
+  return ['app-server', '-c', 'model_provider="swarmbase"'];
+}
+
+/** Adds a user message to a running agent's turn. Rejects when the turn has ended. */
+export type Steer = (message: string) => Promise<void>;
+
+/** An app-server thread item in the shape `codex exec --json` gives it. */
+function execItem(it: Record<string, any>): Record<string, unknown> {
+  switch (it.type) {
+    case 'agentMessage': return { id: it.id, type: 'agent_message', text: it.text };
+    case 'userMessage': return { id: it.id, type: 'user_message', text: (it.content ?? []).map((c: any) => c.text ?? '').join('') };
+    case 'reasoning': return { id: it.id, type: 'reasoning', text: (it.summary ?? []).join('\n') };
+    case 'commandExecution': return { id: it.id, type: 'command_execution', command: it.command, aggregated_output: it.aggregatedOutput ?? '', exit_code: it.exitCode ?? null, status: it.status };
+    case 'fileChange': return { id: it.id, type: 'file_change', changes: it.changes, status: it.status };
+    case 'webSearch': return { id: it.id, type: 'web_search', query: it.query };
+    default: return it;
+  }
 }
 
 function roBindTry(p: string): string[] {
@@ -343,11 +359,9 @@ function priceable(u: Usage): Record<string, number> {
   return { input_tokens: Math.max(0, u.inputTokens - u.cachedInputTokens), cache_read_input_tokens: u.cachedInputTokens, output_tokens: u.outputTokens };
 }
 
-export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: AbortSignal, onActivity: (a: Activity) => void): Promise<CodexOutcome> {
+export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: AbortSignal, onActivity: (a: Activity) => void, onSteerable: (steer: Steer) => void = () => {}): Promise<CodexOutcome> {
   const started = Date.now();
   mkdirSync(join(spec.homeDir, 'tmp'), { recursive: true, mode: 0o700 });
-  const schemaPath = spec.schema ? join(spec.homeDir, 'schema.json') : null;
-  if (schemaPath) writeFileSync(schemaPath, JSON.stringify(strictSchema(spec.schema)));
 
   // Usage accounting lives in the meter callback: it sees every response,
   // including the ones of an agent killed mid-turn.
@@ -395,7 +409,7 @@ export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: A
     TERM: 'dumb',
     NO_COLOR: '1',
   };
-  const codexArgs = buildArgs(spec, schemaPath);
+  const codexArgs = buildArgs();
   const [cmd, args] = spec.sandbox === 'bwrap'
     ? ['bwrap', [...bwrapArgs(spec, env), ...codexArgs]]
     : [spec.codexBin, codexArgs];
@@ -429,51 +443,120 @@ export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: A
   if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
   const timer = spec.timeoutMs === null ? undefined : setTimeout(() => stop('timeout', ''), spec.timeoutMs);
 
-  child.stdin.on('error', () => { /* child died before reading the prompt */ });
-  child.stdin.end(spec.prompt);
+  child.stdin.on('error', () => { /* child died */ });
+  const record = (e: Record<string, unknown>) => { out.write(JSON.stringify(e) + '\n'); };
+
+  let turnEnded = false;
+  let calls = 0;
+  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  const send = (m: Record<string, unknown>) => { child.stdin.write(JSON.stringify(m) + '\n'); };
+  const call = (method: string, params: Record<string, unknown>) => new Promise<any>((resolve, reject) => {
+    pending.set(++calls, { resolve, reject });
+    send({ id: calls, method, params });
+  });
+  const dropPending = () => {
+    for (const p of pending.values()) p.reject(new Error('the agent has ended'));
+    pending.clear();
+  };
+  /** The turn is over (or never began): the server would idle forever, so stop it. */
+  const endTurn = () => {
+    if (turnEnded) return;
+    turnEnded = true;
+    dropPending();
+    child.stdin.end();
+    killGroup('SIGTERM');
+    setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS).unref();
+  };
+
+  const onItem = (raw: Record<string, any>, done: boolean) => {
+    const it = execItem(raw) as Record<string, any>;
+    if (it.type === 'user_message' && it.text === spec.prompt) return;
+    record({ type: done ? 'item.completed' : 'item.started', item: it });
+    switch (it.type) {
+      case 'agent_message':
+        if (done && typeof it.text === 'string') { lastText = it.text; onActivity({ kind: 'text', summary: clip(it.text, 160) }); }
+        break;
+      case 'reasoning':
+        if (done) onActivity({ kind: 'thinking', summary: '…' });
+        break;
+      case 'command_execution':
+        if (!done) onActivity({ kind: 'tool_use', summary: clip(`shell ${it.command ?? ''}`, 160) });
+        else onActivity({ kind: 'tool_result', summary: clip(`${it.exit_code ? 'ERROR ' : ''}${it.aggregated_output ?? ''}`, 160) });
+        break;
+      case 'file_change':
+        if (done) onActivity({ kind: 'tool_use', summary: clip(`edit ${JSON.stringify(it.changes ?? [])}`, 160) });
+        break;
+      case 'web_search':
+        if (done) onActivity({ kind: 'tool_use', summary: clip(`web_search ${it.query ?? ''}`, 160) });
+        break;
+    }
+  };
+
+  const onMessage = (m: Record<string, any>) => {
+    if (m.method === undefined) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (m.error) p?.reject(new Error(String(m.error.message ?? 'request failed')));
+      else p?.resolve(m.result);
+      return;
+    }
+    // The server asks for approvals and user input this way; nobody is there to give them.
+    if (m.id !== undefined) { send({ id: m.id, error: { code: -32601, message: 'not available' } }); return; }
+    const p = m.params ?? {};
+    switch (m.method) {
+      case 'item/started': onItem(p.item, false); break;
+      case 'item/completed': onItem(p.item, true); break;
+      case 'thread/tokenUsage/updated': {
+        const t = p.tokenUsage?.total;
+        if (t) turnUsage = { input_tokens: t.inputTokens, cached_input_tokens: t.cachedInputTokens, output_tokens: t.outputTokens };
+        break;
+      }
+      case 'error':
+        stderrTail = (stderrTail + '\n' + String(p.error?.message ?? '')).slice(-4000);
+        break;
+      case 'turn/completed':
+        if (p.turn?.status === 'completed') record({ type: 'turn.completed', usage: turnUsage });
+        else {
+          failure = String(p.turn?.error?.message ?? `turn ${p.turn?.status}`);
+          record({ type: 'turn.failed', error: { message: failure } });
+        }
+        endTurn();
+        break;
+    }
+  };
 
   let buf = '';
   child.stdout.on('data', (chunk: Buffer) => {
-    out.write(chunk);
     buf += chunk.toString('utf8');
     let nl: number;
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl);
       buf = buf.slice(nl + 1);
       if (!line.trim()) continue;
-      let e: Record<string, any>;
-      try { e = JSON.parse(line); } catch { continue; }
-      if (e.type === 'turn.completed') turnUsage = e.usage ?? null;
-      else if (e.type === 'turn.failed') failure = String(e.error?.message ?? 'turn failed');
-      else if (e.type === 'error') failure = String(e.message ?? 'error');
-      else if (typeof e.type === 'string' && e.type.startsWith('item.') && e.item) {
-        const it = e.item as Record<string, any>;
-        const done = e.type === 'item.completed';
-        switch (it.type) {
-          case 'agent_message':
-            if (done && typeof it.text === 'string') { lastText = it.text; onActivity({ kind: 'text', summary: clip(it.text, 160) }); }
-            break;
-          case 'reasoning':
-            if (done) onActivity({ kind: 'thinking', summary: '…' });
-            break;
-          case 'command_execution':
-            if (e.type === 'item.started') onActivity({ kind: 'tool_use', summary: clip(`shell ${it.command ?? ''}`, 160) });
-            else if (done) onActivity({ kind: 'tool_result', summary: clip(`${it.exit_code ? 'ERROR ' : ''}${it.aggregated_output ?? ''}`, 160) });
-            break;
-          case 'file_change':
-            if (done) onActivity({ kind: 'tool_use', summary: clip(`edit ${JSON.stringify(it.changes ?? [])}`, 160) });
-            break;
-          case 'mcp_tool_call':
-          case 'web_search':
-            if (done) onActivity({ kind: 'tool_use', summary: clip(`${it.type} ${it.query ?? it.tool ?? ''}`, 160) });
-            break;
-          case 'error':
-            // advisory (e.g. "model metadata not found"); the exit code decides
-            stderrTail = (stderrTail + '\n' + String(it.message ?? '')).slice(-4000);
-            break;
-        }
-      }
+      let m: Record<string, any>;
+      try { m = JSON.parse(line); } catch { continue; }
+      onMessage(m);
     }
+  });
+
+  (async () => {
+    await call('initialize', { clientInfo: { name: 'swarmbase', title: 'SwarmBase', version: '1' } });
+    send({ method: 'initialized' });
+    const { thread } = await call('thread/start', { cwd: spec.cwd, ephemeral: true });
+    record({ type: 'thread.started', thread_id: thread.id });
+    const { turn } = await call('turn/start', {
+      threadId: thread.id,
+      input: [{ type: 'text', text: spec.prompt }],
+      ...(spec.schema ? { outputSchema: strictSchema(spec.schema) } : {}),
+    });
+    onSteerable(async (message) => {
+      if (turnEnded) throw new Error('the agent has ended');
+      await call('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: message }] });
+    });
+  })().catch((e: Error) => {
+    if (turnEnded || endReason) return;
+    failure = e.message;
+    endTurn();
   });
   child.stderr.on('data', (chunk: Buffer) => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
@@ -484,6 +567,7 @@ export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: A
     const finish = (code: number | null, spawnError?: Error) => {
       if (settled) return;
       settled = true;
+      dropPending();
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
       if (child.pid !== undefined) untrackAgentGroup(child.pid);
@@ -508,7 +592,7 @@ export function runCodexAgent(spec: CodexAgentSpec, meter: UsageMeter, signal: A
       if (endReason) { fail(endDetail, endReason); return; }
       if (spawnError) { fail(`spawn failed: ${spawnError.message}`, 'exit'); return; }
       if (failure) { fail(`api_error: ${clip(failure, 300)}`, 'result-error'); return; }
-      if (code !== 0) { fail(`exit ${code}; ${clip(stderrTail.replace(/WARNING: proceeding, even though we could not create PATH aliases[^\n]*/g, ''), 400)}`, 'exit'); return; }
+      if (!turnEnded) { fail(`exit ${code}; ${clip(stderrTail.replace(/WARNING: proceeding, even though we could not create PATH aliases[^\n]*/g, ''), 400)}`, 'exit'); return; }
       if (spec.schema) {
         let parsed: unknown = null;
         try { parsed = JSON.parse(lastText); } catch { /* not JSON */ }
@@ -531,7 +615,7 @@ function headerSafe(v: string): string {
 /** Boot-time: a recorded process group whose leader is a SwarmBase-launched
  *  codex (or its bubblewrap wrapper). */
 export function looksLikeCodexAgent(cmd: string): boolean {
-  return /\bcodex\b/.test(cmd) && /\bexec\b/.test(cmd) && cmd.includes('--json') && cmd.includes('--ephemeral');
+  return /\bcodex\b/.test(cmd) && cmd.includes('app-server') && cmd.includes('model_provider="swarmbase"');
 }
 
 export function bwrapAvailable(): boolean {

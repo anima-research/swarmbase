@@ -28,6 +28,25 @@ chmodSync(fakeCli, 0o755);
 const keyFile = join(root, 'key');
 writeFileSync(keyFile, 'fake-key');
 
+/** An app-server that answers "ok", or for the prompt "wait", whatever it is steered with. */
+const fakeCodex = join(root, 'fake-codex');
+writeFileSync(fakeCodex, `#!${process.execPath}
+const send = (m) => console.log(JSON.stringify(m));
+const end = (text) => {
+  send({ method: 'item/completed', params: { item: { id: 'i', type: 'agentMessage', text } } });
+  send({ method: 'turn/completed', params: { turn: { id: 'u', status: 'completed' } } });
+};
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  send({ id, result: { thread: { id: 't' }, turn: { id: 'u' } } });
+  const text = params.input?.[0].text;
+  if (method === 'turn/steer') end(text);
+  else if (method === 'turn/start' && text !== 'wait') end('ok');
+});
+`);
+chmodSync(fakeCodex, 0o755);
+
 let dirs = 0;
 function harness(limits: Partial<Config> = {}) {
   const dataDir = join(root, `data-${++dirs}`);
@@ -169,13 +188,6 @@ test('subagents can not fetch tailnet hosts', () => {
 });
 
 test('defaultEfforts: applied per codex model when the script names no effort, and overridden by one that does', async () => {
-  const fakeCodex = join(root, 'fake-codex');
-  writeFileSync(fakeCodex, `#!/bin/sh
-cat > /dev/null
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
-echo '{"type":"turn.completed","usage":{}}'
-`);
-  chmodSync(fakeCodex, 0o755);
   const dataDir = join(root, `data-${++dirs}`);
   const cfg = parseConfig({
     dataDir,
@@ -205,5 +217,50 @@ return await agent('5', { profile: 'think', effort: 'persistent' }).catch((e) =>
     const efforts = store.readEvents(meta.id).filter((e) => e.type === 'agent_queued').map((e) => (e as { effort?: string | null }).effort ?? null);
     assert.deepEqual(efforts, ['persistent', 'low', null, null]);
     assert.match(readFileSync(join(meta.dir, 'result.json'), 'utf8'), /bad effort/);
+  } finally { await meter.stop(); }
+});
+
+test('steer: reaches a running codex agent of the caller\'s own run, and says why when it can\'t', async () => {
+  const dataDir = join(root, `data-${++dirs}`);
+  const cfg = parseConfig({
+    dataDir,
+    engines: { claude: { bin: fakeCli, baseUrl: null }, codex: { bin: fakeCodex, baseUrl: 'https://g/codex', sandbox: 'none' } } as unknown as Config['engines'],
+    callers: [{ name: 'nestor', tokenSha256: 'a'.repeat(64), apiKeyFile: keyFile, engines: ['claude', 'codex'], maxProfile: 'read', defaultModels: { codex: 'gpt-a' } }] as unknown as Config['callers'],
+  });
+  const caller = cfg.callers[0];
+  const store = new RunStore(dataDir);
+  const meter = new UsageMeter();
+  await meter.start();
+  try {
+    let done = () => {};
+    const ended = new Promise<void>((resolve) => { done = resolve; });
+    const runs = new RunManager(cfg, store, ensureEmptyMcpConfig(dataDir), { runEnded: () => done() }, meter);
+    const tools = new SwarmTools(cfg, store, runs, { runUrl: () => null } as unknown as Notifier);
+    const meta = runs.start({
+      caller, args: null, label: null, defaults: {}, budgetUsd: 5, budgetTokens: 10_000_000, resumeFrom: null,
+      script: `const claude = agent('sleep:3', { profile: 'think' });
+const codex = await agent('wait', { engine: 'codex', profile: 'think' });
+await claude;
+return codex;`,
+    });
+    const steer = async (agent: number, message = 'use metric units', as = caller) => {
+      const r = await tools.callTool(as, 'steer', { runId: meta.id, agent, message });
+      return (r.isError ? 'ERR ' : '') + r.content[0].text;
+    };
+    const until = async (n: number) => {
+      while (!store.readEvents(meta.id).some((e) => e.type === 'agent_start' && e.n === n)) await new Promise((r) => setTimeout(r, 20));
+    };
+    await until(1);
+    await until(2);
+    assert.match(await steer(1), /ERR .*only codex agents can be steered/);
+    assert.match(await steer(9), /ERR .*no agent #9/);
+    assert.match(await steer(2, ' '), /ERR .*empty/);
+    assert.match(await steer(2, 'x', { ...caller, name: 'someone-else' }), /ERR .*no run/);
+    let said = await steer(2);
+    while (/has not started working yet/.test(said)) { await new Promise((r) => setTimeout(r, 20)); said = await steer(2); }
+    assert.match(said, /^Agent #2 .* next step/);
+    await ended;
+    assert.match(readFileSync(join(meta.dir, 'result.json'), 'utf8'), /use metric units/);
+    assert.match(await steer(2), /ERR .*no agent #2 in a running run/);
   } finally { await meter.stop(); }
 });

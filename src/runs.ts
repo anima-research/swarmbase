@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { isUnder, profileRank, type CallerPolicy, type Config, type EngineName, type Profile } from './config.js';
 import { ensureAgentMcpConfig, killAllAgentGroups, runClaudeAgent, readApiKey, type Activity, type AgentOutcome, KILL_GRACE_MS } from './engines/claude.js';
-import { runCodexAgent, strictSchemaProblem } from './engines/codex.js';
+import { runCodexAgent, strictSchemaProblem, type Steer } from './engines/codex.js';
 import type { UsageMeter } from './meter.js';
 import { Semaphore } from './semaphore.js';
 import type { AgentDefaults, AgentStatus, RunMeta, RunStatus, RunStore } from './store.js';
@@ -57,6 +57,9 @@ interface AgentSlot {
   ac: AbortController;
   status: AgentStatus;
   skipped: boolean;
+  engine: EngineName;
+  /** Set while a codex agent's turn is running. */
+  steer?: Steer;
 }
 
 interface ActiveRun {
@@ -251,6 +254,17 @@ export class RunManager {
     slot.skipped = true;
     slot.ac.abort();
     return true;
+  }
+
+  /** Hand a message to a running codex agent. Throws with the reason when it can't be delivered. */
+  async steerAgent(runId: string, n: number, message: string): Promise<void> {
+    const slot = this.active.get(runId)?.agents.get(n);
+    if (!slot) throw new Error(`no agent #${n} in a running run ${runId}`);
+    if (slot.engine !== 'codex') throw new Error(`agent #${n} is a claude agent; only codex agents can be steered`);
+    if (slot.status !== 'queued' && slot.status !== 'running') throw new Error(`agent #${n} has already ended (${slot.status})`);
+    if (!slot.steer) throw new Error(`agent #${n} has not started working yet; try again in a few seconds`);
+    await slot.steer(message);
+    this.store.emit(runId, { type: 'log', message: `[swarmbase] agent ${n} steered: ${message.slice(0, 200)}` });
   }
 
   /** Daemon shutdown: stop every agent process. Runs stay `running` on disk and
@@ -592,7 +606,7 @@ export class RunManager {
       profile: a.profile, effort: a.effort, promptPreview: prompt.slice(0, 600),
     });
 
-    const slot: AgentSlot = { ac: new AbortController(), status: 'queued', skipped: false };
+    const slot: AgentSlot = { ac: new AbortController(), status: 'queued', skipped: false, engine: a.engine };
     run.agents.set(n, slot);
     this.setStatus(run, null, 'queued');
     this.store.saveMeta(meta);
@@ -654,7 +668,7 @@ export class RunManager {
           sandbox: codex.sandbox,
           extraRoBinds: codex.extraRoBinds,
           denyExtra: [safeRealpath(run.caller.apiKeyFile), this.cfg.configPath].filter((p): p is string => !!p),
-        }, this.meter!, slot.ac.signal, onActivity);
+        }, this.meter!, slot.ac.signal, onActivity, (steer) => { slot.steer = steer; });
         if (o.unpriced) this.store.emit(meta.id, { type: 'log', message: `[swarmbase] agent ${n}: no price row for ${a.model}; ${o.tokens} tokens charged as $0 against the USD budget (set config.prices to shadow-price it); the run's token budget bounds it` });
         spentTokens = o.tokens;
         outcome = o;

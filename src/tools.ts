@@ -83,6 +83,19 @@ export class SwarmTools implements ToolHost {
         },
       },
       {
+        name: 'steer',
+        description: 'Send a message to a running codex agent while it works, to correct it or add a requirement. It reads the message at its next step; a command it is already running is not interrupted. Claude agents can\'t be steered.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            runId: { type: 'string' },
+            agent: { type: 'integer', description: 'The agent\'s number, as `status` shows it.' },
+            message: { type: 'string' },
+          },
+          required: ['runId', 'agent', 'message'],
+        },
+      },
+      {
         name: 'list',
         description: 'Your recent runs.',
         inputSchema: {
@@ -124,6 +137,7 @@ export class SwarmTools implements ToolHost {
         case 'result': return this.result(caller, args);
         case 'cancel': return this.cancel(caller, args);
         case 'extend': return this.extend(caller, args);
+        case 'steer': return await this.steer(caller, args);
         case 'list': return this.list(caller, args);
         case 'guide': return text(guideText({
           defaultModel: caller.defaultModel,
@@ -248,6 +262,15 @@ export class SwarmTools implements ToolHost {
     const deadline = this.runs.extendDeadline(meta.id, hours * 3_600_000);
     if (!deadline) return text(`Run ${meta.id} has ended or is ending, so its deadline was not changed. \`resume\` starts a new run from its finished results.`, true);
     return text(`Run ${meta.id} now has until ${deadline}.`);
+  }
+
+  private async steer(caller: CallerPolicy, args: Record<string, unknown>): Promise<ToolResult> {
+    const meta = this.own(caller, args);
+    const n = Number(args.agent);
+    const message = String(args.message ?? '').trim();
+    if (!message) return text('message is empty.', true);
+    await this.runs.steerAgent(meta.id, n, message);
+    return text(`Agent #${n} of run ${meta.id} will read your message at its next step.`);
   }
 
   private list(caller: CallerPolicy, args: Record<string, unknown>): ToolResult {
