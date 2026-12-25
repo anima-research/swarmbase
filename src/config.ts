@@ -39,6 +39,9 @@ export interface CodexEngineConfig {
   maxTokensDefault: number;
   /** Largest per-agent ceiling a script may ask for; `opts.maxTokens` is clamped to it. */
   maxTokensMax: number;
+  /** Effort per model id for agents that name none, e.g. `{"gpt-6.3-astra": "persistent"}`.
+   *  A model without an entry runs at its own default. */
+  defaultEfforts: Record<string, string>;
   /** Extra read-only paths mounted into the wrapper (a CA bundle, a toolchain). */
   extraRoBinds: string[];
 }
@@ -130,7 +133,7 @@ const DEFAULTS: Omit<Config, 'callers'> = {
   previewChars: 4000,
   engines: {
     claude: { bin: 'claude', baseUrl: null },
-    codex: { bin: 'codex', baseUrl: null, sandbox: 'bwrap', maxTokensDefault: 3_000_000, maxTokensMax: 3_000_000, extraRoBinds: [] },
+    codex: { bin: 'codex', baseUrl: null, sandbox: 'bwrap', maxTokensDefault: 3_000_000, maxTokensMax: 3_000_000, defaultEfforts: {}, extraRoBinds: [] },
   },
   deleteWorkOnEnd: true,
   agentMcpServers: {},

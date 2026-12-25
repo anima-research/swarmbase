@@ -29,12 +29,15 @@ import { wrapScript } from './runner/wrap.js';
 
 const RUNNER_PATH = fileURLToPath(new URL('./runner/runner.js', import.meta.url));
 const PKG_ROOT = resolve(dirname(RUNNER_PATH), '../../..');
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORTS: Record<EngineName, string[]> = {
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'],
+};
 const MODEL_RE = /^[A-Za-z0-9._:@/\[\]-]{1,100}$/;
 const MIN_AGENT_USD = 0.03;
 /** Smallest token reservation worth starting a codex agent on (one request re-sends the whole context). */
 const MIN_AGENT_TOKENS = 20_000;
-const CODEX_EFFORTS: Record<string, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
+const CODEX_EFFORTS: Record<string, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh', persistent: 'persistent' };
 const MAX_LOG_EVENTS = 2000;
 const MAX_PHASES = 100;
 const WATCHDOG_INTERVAL_MS = 30_000;
@@ -422,9 +425,9 @@ export class RunManager {
     const model = String(opts.model ?? (engine === 'claude' ? d.model : undefined) ?? caller.defaultModels[engine]);
     if (!MODEL_RE.test(model)) throw new Error(`bad model id ${JSON.stringify(model)}`);
 
-    const effortRaw = opts.effort ?? d.effort ?? null;
+    const effortRaw = opts.effort ?? d.effort ?? (engine === 'codex' ? this.cfg.engines.codex.defaultEfforts[model] : undefined) ?? null;
     let effort = effortRaw === null ? null : String(effortRaw);
-    if (effort !== null && !EFFORTS.has(effort)) throw new Error(`bad effort "${effort}" (low | medium | high | xhigh | max)`);
+    if (effort !== null && !EFFORTS[engine].includes(effort)) throw new Error(`bad effort "${effort}" (${EFFORTS[engine].join(' | ')})`);
     if (effort !== null && engine === 'codex' && CODEX_EFFORTS[effort] !== effort) {
       warnings.push(`effort "${effort}" is not a Codex level; sent as "${CODEX_EFFORTS[effort]}"`);
       effort = CODEX_EFFORTS[effort];

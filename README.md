@@ -68,7 +68,8 @@ so no host-realm object is reachable from the script. A watchdog fails a run who
   "engines": {
     "claude": { "bin": "/usr/local/bin/claude", "baseUrl": "https://<gateway>/anthropic" },  // baseUrl optional; null = the vendor API
     "codex":  { "bin": "/usr/local/bin/codex", "baseUrl": "https://<gateway>/codex",         // omit baseUrl to leave the engine off
-                "sandbox": "bwrap", "maxTokensDefault": 3000000, "maxTokensMax": 3000000 }   // a bare bin name is resolved on PATH at start
+                "sandbox": "bwrap", "maxTokensDefault": 3000000, "maxTokensMax": 3000000,
+                "defaultEfforts": { "gpt-6.3-astra": "persistent" } }    // optional, per model id; a bare bin name is resolved on PATH at start
   },
   "maxConcurrentAgents": 10, "perRunConcurrency": 8, "maxAgentsPerRun": 200,
   "runTimeoutMs": 86400000,                                     // a run's deadline; callers push it back with `extend`
@@ -172,7 +173,7 @@ Codex isolation differs from Claude Code's, and the engine compensates:
   engine's Bash. Sub-agents, goals, image viewing and user-input requests are off in every profile.
 - `schema` is strict on this engine: the engine adds `additionalProperties: false` to every object, and `agent()`
   throws up front when a property is missing from `required` (optional = nullable type) or an object allows extras.
-- `effort: "max"` is not a Codex level; it is sent as `xhigh`.
+- `effort: "max"` is not a Codex level; it is sent as `xhigh`. `persistent` is accepted for the models that have it.
 - `maxTokens` counts every request's full context, so a one-command task is ~10k tokens; keep the ceiling ≥ 50k.
 
 Deploying the codex engine, in order: the caller's key file holds a gateway token valid on the codex leg (and on

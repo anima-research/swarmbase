@@ -60,7 +60,7 @@ test('a relative dataDir is made absolute, since agents are started in other dir
 });
 
 test('the guide names the extra tools', () => {
-  const opts = { defaultModel: 'm', engines: ['claude'], defaultModels: {}, maxProfile: 'read', budgetDefault: 5, budgetMax: 25, tokensDefault: 1, tokensMax: 1, maxAgents: 1, perRun: 1, agentTimeoutMs: null, runTimeoutMs: 1, cwdRoots: [] };
+  const opts = { defaultModel: 'm', engines: ['claude'], defaultModels: {}, maxProfile: 'read', budgetDefault: 5, budgetMax: 25, tokensDefault: 1, tokensMax: 1, maxAgents: 1, perRun: 1, agentTimeoutMs: null, runTimeoutMs: 1, cwdRoots: [], codexEffort: null };
   assert.match(guideText({ ...opts, agentTools: ['search'] }), /plus WebFetch\/WebSearch, and the search tools\./);
   assert.match(guideText({ ...opts, agentTools: [] }), /plus WebFetch\/WebSearch\. write:/);
 });

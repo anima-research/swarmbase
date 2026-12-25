@@ -1,7 +1,7 @@
 import { GUIDE_EXAMPLES } from './guide-examples.js';
 
 /** The authoring reference handed to callers by the `guide` tool. */
-export function guideText(opts: { defaultModel: string; engines: string[]; defaultModels: Record<string, string>; maxProfile: string; budgetDefault: number; budgetMax: number; tokensDefault: number; tokensMax: number; maxAgents: number; perRun: number; agentTimeoutMs: number | null; runTimeoutMs: number; cwdRoots: string[]; agentTools: string[] }): string {
+export function guideText(opts: { defaultModel: string; engines: string[]; defaultModels: Record<string, string>; codexEffort: string | null; maxProfile: string; budgetDefault: number; budgetMax: number; tokensDefault: number; tokensMax: number; maxAgents: number; perRun: number; agentTimeoutMs: number | null; runTimeoutMs: number; cwdRoots: string[]; agentTools: string[] }): string {
   const codex = opts.engines.includes('codex');
   const agentTools = opts.agentTools.length ? `, and the ${opts.agentTools.join(', ')} tools` : '';
   return `# SwarmBase — writing a run
@@ -47,7 +47,7 @@ the top is optional; \`meta.name\` becomes the run label if you didn't give one.
   - \`model\` — default "${opts.defaultModel}" (claude). Any Claude model id or alias (haiku | sonnet | opus).${codex ? `
     With engine "codex": default "${opts.defaultModels.codex}"; any model the Codex endpoint serves.` : ''}
   - \`effort\` — low | medium | high | xhigh | max (omit for the model default).${codex ? ` Codex has no "max":
-    it is sent as xhigh.
+    it is sent as xhigh.${opts.codexEffort ? ` With "${opts.defaultModels.codex}" the default here is "${opts.codexEffort}"; name another level for a short task.` : ''}
   - \`maxTokens\` — engine "codex" only: the agent's token ceiling (input + output over all its requests); it ends
     as null when crossed. Every request re-sends the whole context, so a one-command task is ~10k and a few tool
     calls reach 50–100k; don't set it below ~50k. The ceiling is clamped to a per-agent maximum, and it is reserved

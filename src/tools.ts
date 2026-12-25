@@ -129,6 +129,7 @@ export class SwarmTools implements ToolHost {
           defaultModel: caller.defaultModel,
           engines: caller.engines,
           defaultModels: caller.defaultModels,
+          codexEffort: this.cfg.engines.codex.defaultEfforts[caller.defaultModels.codex] ?? null,
           maxProfile: caller.maxProfile,
           budgetDefault: caller.runUsdDefault,
           budgetMax: caller.runUsdMax,
