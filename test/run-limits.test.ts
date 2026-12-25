@@ -10,6 +10,7 @@ import { denyRules, ensureEmptyMcpConfig } from '../src/engines/claude.js';
 import { RunManager } from '../src/runs.js';
 import { RunStore, type RunMeta } from '../src/store.js';
 import { SwarmTools } from '../src/tools.js';
+import { UsageMeter } from '../src/meter.js';
 import type { Notifier } from '../src/notifier.js';
 
 const root = mkdtempSync(join(tmpdir(), 'swarmbase-limits-'));
@@ -165,4 +166,44 @@ test('the extend tool: only your own running run, by a sane amount, and status s
 
 test('subagents can not fetch tailnet hosts', () => {
   assert.ok(denyRules('/data').includes('WebFetch(domain:*.ts.net)'));
+});
+
+test('defaultEfforts: applied per codex model when the script names no effort, and overridden by one that does', async () => {
+  const fakeCodex = join(root, 'fake-codex');
+  writeFileSync(fakeCodex, `#!/bin/sh
+cat > /dev/null
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed","usage":{}}'
+`);
+  chmodSync(fakeCodex, 0o755);
+  const dataDir = join(root, `data-${++dirs}`);
+  const cfg = parseConfig({
+    dataDir,
+    engines: {
+      claude: { bin: fakeCli, baseUrl: null },
+      codex: { bin: fakeCodex, baseUrl: 'https://g/codex', sandbox: 'none', defaultEfforts: { 'gpt-a': 'persistent' } },
+    } as unknown as Config['engines'],
+    callers: [{ name: 'nestor', tokenSha256: 'a'.repeat(64), apiKeyFile: keyFile, engines: ['claude', 'codex'], maxProfile: 'read', defaultModels: { codex: 'gpt-a' } }] as unknown as Config['callers'],
+  });
+  const store = new RunStore(dataDir);
+  const meter = new UsageMeter();
+  await meter.start();
+  try {
+    let done = () => {};
+    const ended = new Promise<void>((resolve) => { done = resolve; });
+    const runs = new RunManager(cfg, store, ensureEmptyMcpConfig(dataDir), { runEnded: () => done() }, meter);
+    const meta = runs.start({
+      caller: cfg.callers[0], args: null, label: null, defaults: {}, budgetUsd: 5, budgetTokens: 10_000_000, resumeFrom: null,
+      script: `const c = { engine: 'codex', profile: 'think' };
+await agent('1', c);
+await agent('2', { ...c, effort: 'low' });
+await agent('3', { ...c, model: 'gpt-b' });
+await agent('4', { profile: 'think' });
+return await agent('5', { profile: 'think', effort: 'persistent' }).catch((e) => e.message);`,
+    });
+    await ended;
+    const efforts = store.readEvents(meta.id).filter((e) => e.type === 'agent_queued').map((e) => (e as { effort?: string | null }).effort ?? null);
+    assert.deepEqual(efforts, ['persistent', 'low', null, null]);
+    assert.match(readFileSync(join(meta.dir, 'result.json'), 'utf8'), /bad effort/);
+  } finally { await meter.stop(); }
 });
