@@ -8,7 +8,7 @@ shows every run live.
 ```
 resident (MCPL host) ──MCPL over WS ?token=──▶ swarmbase daemon (127.0.0.1:7360)
                                                  ├─ script runner per run (node --experimental-permission + vm)
-                                                 ├─ agent() → one headless `claude -p` (or `codex exec`) process per call
+                                                 ├─ agent() → one headless `claude -p` (or `codex app-server`) process per call
                                                  ├─ run store  ~/.swarmbase/runs/<stamp>-<runId>/
                                                  └─ dashboard  (tailscale serve → tailnet only)
 ```
@@ -27,6 +27,7 @@ Why it's a daemon and not a host module:
 | `result` | the return value, paged |
 | `cancel` | stop a run (finished agent results stay cached) |
 | `extend` | push a running run's deadline back: `{runId, hours}` |
+| `steer` | send a message to a running codex agent: `{runId, agent, message}` |
 | `list` | the caller's recent runs |
 | `resume` | re-run a script; identical agent() calls that already succeeded replay from the journal for free |
 | `guide` | the authoring reference (`src/guide.ts`) |
@@ -126,7 +127,7 @@ its own gateway identity rather than the resident's, so a burst never moves the 
 | engine | subagent | models | budget |
 |---|---|---|---|
 | `claude` (default) | `claude -p` | Claude ids/aliases | `--max-budget-usd` from the CLI's own cost report |
-| `codex` | `codex exec --json` | whatever the codex endpoint serves (`gpt-…`) | token ceiling (`opts.maxTokens`) reserved from the run's token budget; USD too when `prices` has a row for the model |
+| `codex` | `codex app-server` (stdio) | whatever the codex endpoint serves (`gpt-…`) | token ceiling (`opts.maxTokens`) reserved from the run's token budget; USD too when `prices` has a row for the model |
 
 Scripts pick with `agent(prompt, { engine: 'codex' })`; a caller's `engines` list says which it may use. The run-level
 `model` default applies to claude agents; codex agents fall back to the caller's `defaultModels.codex`.

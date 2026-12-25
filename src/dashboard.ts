@@ -53,7 +53,7 @@ function clip(s: unknown, n: number): string {
   return t.length > n ? t.slice(0, n) + `… [${t.length - n} more chars]` : t;
 }
 
-/** Raw engine stream lines (Claude Code stream-json or Codex exec JSONL) → a compact, renderable transcript. */
+/** Raw engine stream lines (Claude Code stream-json or `codex exec`-shaped JSONL) → a compact, renderable transcript. */
 export function normalizeTranscript(raw: string): unknown[] {
   const items: unknown[] = [];
   for (const line of raw.split('\n')) {
@@ -65,7 +65,8 @@ export function normalizeTranscript(raw: string): unknown[] {
     } else if (typeof e.type === 'string' && e.type.startsWith('item.') && e.item) {
       const it = e.item as Record<string, any>;
       if (e.type !== 'item.completed') continue;
-      if (it.type === 'agent_message') items.push({ kind: 'text', text: clip(it.text ?? '', 20_000) });
+      if (it.type === 'user_message') items.push({ kind: 'text', text: `[steered] ${clip(it.text ?? '', 20_000)}` });
+      else if (it.type === 'agent_message') items.push({ kind: 'text', text: clip(it.text ?? '', 20_000) });
       else if (it.type === 'reasoning') items.push({ kind: 'thinking', text: clip(it.text ?? '', 8_000) });
       else if (it.type === 'command_execution') {
         items.push({ kind: 'tool_use', name: 'shell', input: clip(it.command ?? '', 6_000) });
